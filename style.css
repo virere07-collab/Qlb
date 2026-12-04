@@ -76,3 +76,7 @@
 @media (max-width: 600px) {
     .qlv-panel { left: 8px; right: 8px; width: auto; top: 50px; max-height: calc(100dvh - 120px); }
 }
+
+.qlv-menu { display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 10px 0; }
+.qlv-tab { margin: 0; padding: 4px 9px; font-size: .8em; color: inherit; background: transparent; border: 1px solid var(--SmartThemeBorderColor, #444); border-radius: 999px; cursor: pointer; }
+.qlv-tab[aria-pressed="true"] { border-color: var(--SmartThemeQuoteColor, #7aa7ff); background: rgba(127, 127, 127, .25); }
