@@ -4,11 +4,11 @@
  * A lightweight, READ-ONLY panel to browse the lorebooks (World Info) that
  * apply to the current chat, without opening the World Info editor.
  *
- * - Sources: global lorebooks, the chat lorebook, and the character's
- *   (or group members') primary lorebook.
+ * - Sources: global, chat, persona, and the character's (or group members')
+ *   primary and additional lorebooks.
  * - Nothing is written, saved, cached on disk or duplicated. Settings are not stored.
  * - Uses only SillyTavern.getContext() (+ the public /api/worldinfo/get
- *   endpoint as a fallback). No core files are touched.
+ *   endpoint as a fallback), and reads world_info for additional lorebooks.
  *
  * Install: SillyTavern/public/scripts/extensions/third-party/quick-lorebook-viewer/
  *   (or data/<user>/extensions/quick-lorebook-viewer/) and reload.
@@ -18,10 +18,12 @@ const BTN_ID = 'qlv_button';
 const MENU_ID = 'qlv_menu_item';
 const PANEL_ID = 'qlv_panel';
 const MAX_KEY_CHIPS = 5;
+const CATEGORIES = ['All', 'Global', 'Chat', 'Character', 'Additional', 'Persona'];
 
 const state = {
     token: 0,
     books: [],
+    category: 'All',
     openEntries: new Set(), // UI state only, lives in memory
 };
 
@@ -29,6 +31,7 @@ let panel = null;
 let listEl = null;
 let searchEl = null;
 let statusEl = null;
+let menuEl = null;
 let refreshTimer = null;
 
 const ctx = () => SillyTavern.getContext();
@@ -54,7 +57,18 @@ function toArr(v) {
 /* Data: which lorebooks apply, and loading them (read-only)           */
 /* ------------------------------------------------------------------ */
 
-function collectSources() {
+// "Additional lorebooks" are kept in World Info settings, which getContext() does not expose.
+async function additionalLore() {
+    try {
+        const { world_info } = await import('/scripts/world-info.js');
+        return world_info?.charLore ?? [];
+    } catch (err) {
+        console.warn('[QLV] could not read additional lorebooks', err);
+        return [];
+    }
+}
+
+async function collectSources() {
     const c = ctx();
     const map = new Map(); // lorebook name -> Set of source tags
     const add = (name, tag) => {
@@ -70,6 +84,9 @@ function collectSources() {
     // Chat lorebook.
     add(c.chatMetadata?.world_info, 'Chat');
 
+    // Persona lorebook.
+    add(c.powerUserSettings?.persona_description_lorebook, 'Persona');
+
     // Character lorebook (or each group member's).
     const chars = [];
     if (c.groupId != null) {
@@ -81,8 +98,12 @@ function collectSources() {
     } else if (c.characterId != null && c.characters?.[c.characterId]) {
         chars.push(c.characters[c.characterId]);
     }
+    const extra = await additionalLore();
     for (const ch of chars) {
-        add(ch?.data?.extensions?.world, chars.length > 1 ? `Character: ${ch.name}` : 'Character');
+        const suffix = chars.length > 1 ? `: ${ch.name}` : '';
+        add(ch.data?.extensions?.world, `Character${suffix}`);
+        const fileName = ch.avatar?.replace(/\.[^/.]+$/, '');
+        extra.find(x => x.name === fileName)?.extraBooks?.forEach(book => add(book, `Additional${suffix}`));
     }
 
     return [...map.entries()].map(([name, tags]) => ({ name, tags: [...tags] }));
@@ -133,7 +154,8 @@ function normalizeBook(src, data) {
 async function load() {
     const token = ++state.token;
     setStatus('Loading…');
-    const sources = collectSources();
+    const sources = await collectSources();
+    if (token !== state.token) return;
     if (!sources.length) {
         state.books = [];
         render();
@@ -212,18 +234,40 @@ function buildEntry(book, e) {
     return d;
 }
 
+const inCategory = (tags, category) => category === 'All' || tags.some(t => t.split(':')[0] === category);
+
+function renderMenu() {
+    menuEl.replaceChildren(...CATEGORIES.map((category) => {
+        const count = state.books.filter(b => inCategory(b.tags, category)).length;
+        const btn = el('button', 'qlv-tab', `${category} ${count}`);
+        btn.type = 'button';
+        btn.setAttribute('aria-pressed', String(category === state.category));
+        btn.addEventListener('click', () => {
+            state.category = category;
+            render();
+        });
+        return btn;
+    }));
+}
+
 function render() {
     if (!listEl) return;
+    renderMenu();
     listEl.replaceChildren();
 
     if (!state.books.length) {
         listEl.append(el('div', 'qlv-empty',
-            'No lorebook is attached to this chat. Attach one as a global, chat or character lorebook in the World Info panel.'));
+            'No lorebook is attached. Attach a global, chat, character, additional or persona lorebook.'));
         setStatus('0 lorebooks');
         return;
     }
 
-    for (const book of state.books) {
+    const books = state.books.filter(b => inCategory(b.tags, state.category));
+    if (!books.length) {
+        listEl.append(el('div', 'qlv-empty', `No ${state.category} lorebook here.`));
+    }
+
+    for (const book of books) {
         const bk = el('details', 'qlv-book');
         bk.open = true;
 
@@ -278,7 +322,7 @@ function applyFilter() {
 
     const old = listEl.querySelector('.qlv-nomatch');
     if (old) old.remove();
-    if (searching && state.books.length && shown === 0) {
+    if (searching && total > 0 && shown === 0) {
         listEl.append(el('div', 'qlv-empty qlv-nomatch', 'No entries match your search.'));
     }
 
@@ -324,10 +368,11 @@ function buildPanel() {
     searchEl.addEventListener('input', applyFilter);
     searchWrap.append(searchEl);
 
+    menuEl = el('div', 'qlv-menu');
     statusEl = el('div', 'qlv-status');
     listEl = el('div', 'qlv-list');
 
-    panel.append(header, searchWrap, statusEl, listEl);
+    panel.append(header, menuEl, searchWrap, statusEl, listEl);
     document.body.append(panel);
 }
 
@@ -398,9 +443,10 @@ jQuery(() => {
     const { eventSource, eventTypes } = ctx();
     addButton();
 
-    for (const name of ['CHAT_CHANGED', 'WORLDINFO_UPDATED', 'WORLDINFO_SETTINGS_UPDATED', 'GROUP_UPDATED', 'CHARACTER_EDITED']) {
+    for (const name of ['CHAT_CHANGED', 'WORLDINFO_UPDATED', 'WORLDINFO_SETTINGS_UPDATED', 'GROUP_UPDATED', 'CHARACTER_EDITED', 'PERSONA_CHANGED']) {
         if (eventTypes?.[name]) eventSource.on(eventTypes[name], scheduleRefresh);
     }
     // Global lorebook selection changes.
     $(document).on('change', '#world_info', scheduleRefresh);
 });
+    
